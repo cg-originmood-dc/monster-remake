@@ -149,6 +149,7 @@ pub struct LostCombo {
 /// （掉檔, 隨機檔）拆法湊出來，原程式把那些拆法的權重全部加在同一列上。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ApparentCombo {
+    pub class: Option<u8>,
     /// 逐軸的 `表觀檔次[i] − 圖鑑檔次[i]`，也就是 `隨機檔[i] − 掉檔[i]`。
     ///
     /// 可正可負，原程式就是照這個數字原樣印（`0 -4 1 2 1`）。
@@ -188,7 +189,7 @@ impl Distribution {
         // 掉檔組合 → 機率總和。相異組合最多 5^5 = 3125 種，實務上遠少於此。
         let mut combos: BTreeMap<[i32; AXES], f64> = BTreeMap::new();
         // 表觀檔次組合 → 機率總和（原程式結果欄的那幾列）。
-        let mut apparent: BTreeMap<[i32; AXES], f64> = BTreeMap::new();
+        let mut apparent: BTreeMap<([i32; AXES], Option<u8>), f64> = BTreeMap::new();
         let cat = catalog.to_array();
 
         for (c, &p) in candidates.iter().zip(&percent) {
@@ -216,7 +217,7 @@ impl Distribution {
             if (0..TOTAL_LOST_SLOTS as i32).contains(&lost_sum) {
                 lost_total_marginal[lost_sum as usize] += p;
                 *combos.entry(lost_tuple).or_insert(0.0) += p;
-                *apparent.entry(apparent_tuple).or_insert(0.0) += p;
+                *apparent.entry((apparent_tuple, c.capture.map(|x| x.class))).or_insert(0.0) += p;
             }
         }
 
@@ -240,7 +241,8 @@ impl Distribution {
         let mut apparent_combos: Vec<ApparentCombo> = apparent
             .into_iter()
             .filter(|&(_, percent)| percent > 0.0)
-            .map(|(apparent, percent)| ApparentCombo {
+            .map(|((apparent, class), percent)| ApparentCombo {
+                class,
                 apparent,
                 total: RANDOM_POOL - apparent.iter().sum::<i32>(),
                 percent,
@@ -483,6 +485,7 @@ mod tests {
         let cat = catalog.to_array();
         let g = grow.to_array();
         Candidate {
+            capture: None,
             grow,
             manual: [0; AXES],
             random,

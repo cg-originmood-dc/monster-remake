@@ -434,8 +434,8 @@ export function App({ boot }) {
 }
 
 const MODE_HINT = {
-    smart: '智：家寵，等級點自由分配',
-    wild: '野：野寵，等級點由系統隨機分配',
+    smart: '智：魔觀先試未加點及純點，再逐步增加配點軸數',
+    wild: '野：魔觀依入手等級試算第 0 至 5 系',
     none: '無：完全未加點',
     hp: '體：每升一級都加體力',
     atk: '力：每升一級都加力量',
@@ -462,7 +462,7 @@ const toGrowDto = (grow, bprate100) => ({
 });
 
 /**
- * 「入手等級 N」＝ 1→N 的點是系統配的，不算玩家加點。
+ * 「入手等級 N」＝ 1→N 期間按系別成長，不算玩家加點。
  *
  * 入手等級不可能高過當前等級，但兩個欄位是分開改的，所以在這裡夾一次 ——
  * 靠每個 setter 各自維護不變條件，遲早會漏掉一個。
@@ -512,7 +512,7 @@ function buildGuessReq(s, grow, parsed, planEditable, catchTarget) {
         manual: planEditable ? manualPlan(s) : null,
         catch_stat: catchTarget,
         mode: s.matchMode,
-        // 野寵的隨機檔完全未知，代數估計的 ±1 鄰域接不住，一律窮舉 1001 組。
+        // 魔觀直接按能力區間列舉。其餘比對方式保留舊的搜尋選項。
         exhaustive: s.calcMode === 'wild',
         tolerance: null,
         target_grow: null,

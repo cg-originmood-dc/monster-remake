@@ -25,7 +25,7 @@
 //! 另外，原程式比對時用的隨機檔來源沒查出來；
 //! 這裡把它開成參數（[`Query::random`]），預設跟介面其他地方一樣是 `[2,2,2,2,2]`。
 
-use crate::bp::{Bp, Stat, AXES};
+use crate::bp::{Stat, AXES};
 use crate::grow::GrowRange;
 
 /// 能力項數 —— 血 魔 攻 防 敏 精神 回復，順序同 [`Stat::to_array`]。
@@ -114,14 +114,7 @@ impl Query {
     /// 評估一隻寵物。
     pub fn evaluate(&self, grow: GrowRange) -> Verdict {
         let lvl = self.lvl.max(1);
-        let at = grow.calc_bp_at_level(lvl, None);
-
-        // 不加點的 BP ＝ 基礎成長 ＋ 隨機檔（隨機檔一樣要乘 bprate）
-        let mut bps = at.base_bp.to_array();
-        for (i, &r) in self.random.iter().enumerate() {
-            bps[i] += f64::from(r) * grow.bprate;
-        }
-        let base = Bp::from_array(bps).calc_real_num();
+        let base = grow.bp_at(lvl, self.random, [0; AXES]).calc_real_num();
 
         Verdict {
             base,

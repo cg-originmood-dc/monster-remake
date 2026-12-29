@@ -1,78 +1,10 @@
-//! 推算引擎：由觀測到的能力值反推「實際檔次 ＋ 隨機檔 ＋ 加點分布」。
-//!
-//! 這是整個移植最有價值的一塊 —— 使用者的原話是「對於野寵跟一些推算，
-//! 魔物觀測站做的還是比較好」。
-//!
-//! # 解的結構
-//!
-//! 一隻寵物在某等級的 BP 由三項相加而成：
-//!
-//! ```text
-//! bp[i] = 檔次[i] * bprate + fullRates[檔次[i]] * (lvl - 1)   // 基礎成長
-//!       + bprate * random[i]                                  // 隨機檔，Σrandom = 10
-//!       + manual[i]                                           // 玩家加點，Σmanual = point
-//! ```
-//!
-//! 觀測到的只有取整後的五項能力，所以要反推 `(檔次, random, manual)` 三組未知數。
-//! 搜尋分三層：
-//!
-//! 1. **檔次** — 圖鑑值是上限，每軸最多掉 4 檔 → `5^5 = 3125` 組（[`GrowRange::loop_range`]）
-//! 2. **加點** — `(a,b,c,d,e)` 總和 = `point`，各軸受 softLimit 限制
-//! 3. **隨機檔** — 用反矩陣代數估計後在 ±1 鄰域列舉（[`RandomSearch::Ball`]），
-//!    或直接窮舉全部 1001 組（[`RandomSearch::Exhaustive`]）
-//!
-//! # 三種比對模式
-//!
-//! | 模式 | 作法 | 來源 |
-//! |---|---|---|
-//! | [`MatchMode::Exact`] | 取整後整數相等 | cg-pet-calc |
-//! | [`MatchMode::Observer`] | 逐軸依 `檔次 % 5` 決定要不要試 ±容差 | **原程式** |
-//! | [`MatchMode::Tolerant`] | 全軸一律 ± 容差 | 移植版自己的延伸 |
-//!
-//! 精確比對在野寵高等案例常常直接「無解」：等級一高，成長係數累積出來的浮點
-//! 尾巴會把值推過取整邊界。`Observer` 與 `Tolerant` 都是為了接住這件事，
-//! 差別在放寬的範圍。
-//!
-//! # ⚠️ 這裡的列舉路徑就是原程式的作法
-//!
-//! 本檔早期的檔頭寫過「原程式把容差用在區間二分搜尋上，不是這裡的列舉路徑」
-//! —— **那是錯的**，是看反編譯看岔了。原程式的建表函式是 13 層巢狀 `for`
-//! （分組 5 + 4 + 4：五軸檔次，加點與隨機檔各 4 個自由度），跟這裡同一類作法。
-//! 更正紀錄在 `CLAUDE.md` §3.4。
-//!
-//! 真正的差別在**容差擺哪裡**：原程式比對能力值一律精確，容差只用在檔次上，
-//! 而且只在該軸檔次落在 `fullRates` 五週期不規則處（`% 5 ∈ {0, 1}`）時才放寬。
-//! 這條規則由 [`crate::tolerance::tier_nudges`] 實作，[`MatchMode::Observer`] 用它。
-//!
-//! ### ⚠️ 偏移量加在 BP 上，這一步是推論不是實證
-//!
-//! 原程式那五個帶容差的比對是「候選記錄裡第 i 個浮點值 ± tol 之後 `Trunc`，
-//! 跟第 i 個輸入框比」，而分類用的檔次也是第 i 軸 —— **逐軸一對一**。
-//! 移植版沒有那組輸入框（那是原程式候選表的事後篩選面板），所以偏移量改加在
-//! 列舉路徑上同樣逐軸一對一的量，也就是 `bp[i]`。
-//!
-//! 這樣接的理由是**量綱對得上**：要修的誤差來自 `fullRates[檔次[i]] * (lvl-1)`，
-//! 那一項就住在 `bp[i]` 裡，`0.005` 的半階也是 BP 單位。容差公式
-//! `(等級差)/200` 同樣是 BP 單位 —— 59 級累積下來是 `58 × 0.005 = 0.29`，
-//! 正好是會被上界 0.1 夾住的量級。
-//!
-//! 副作用是偏移會被正算矩陣放大：`bp[MP]` 動 0.1，魔力那一項就動 1.0（係數 10）。
-//! 那不是 bug，是誤差本來就會這樣傳遞 —— 但也意味著高係數軸放寬得比較多。
-//! **沒有實證的是原程式那五個浮點值到底是不是 BP**（候選記錄的 doubles[8..12]，
-//! 語意未解）。若日後查清楚不是，要改的就是這裡。
-//!
-//! [`MatchMode::Tolerant`] 則是移植版早期照著錯誤理解做出來的東西。它比
-//! `Observer` 寬，**不是原程式的行為**，但拿來當「真的推不出來時最後試一次」
-//! 還是有用，所以保留。預設容差取 [`crate::tolerance::TOL_MAX`]（0.1）：
-//! 拿 cg-pet-calc 測試套件裡「純白液態史萊姆 59 級」窮舉所有整數組合後，
-//! 最小可達的最大單項誤差是 **0.07**，0.1 剛好蓋得住又不超過原程式自己的上界。
-//! 要自訂請用 [`GuessOptions::tolerance`]。
+//! 從五項取整能力反推出每軸可行的檔次、隨機檔與配點，然後聯立檢查總和與能力。
+//! 同一組實檔、隨機檔、配點只計一次機率。
 
-use crate::tolerance::{level_span_tolerance, tier_nudges, MAX_NUDGES, TOL_MAX};
-
-use crate::bp::{fix_pos, matrix as fwd, Bp, Stat, AXES, PROP_BASE};
-use crate::grow::{GrowRange, LossBounds, RandomBounds, RANDOM_POOL};
-use crate::matrix::{apply_inv, stat_to_bp};
+use crate::bp::{fix_pos, Bp, Stat, AXES, PROP_BASE};
+use crate::grow::{Capture, GrowRange, LossBounds, RandomBounds, RANDOM_POOL};
+use crate::matrix::{lu_solve, M_BP};
+use crate::tolerance::{observer_offsets, TOL_MAX};
 
 /// 觀測到的寵物：等級 ＋ 五項能力（顯示順序 血魔攻防敏）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,11 +47,6 @@ impl Target {
             self.agi + 1,
         )
     }
-
-    #[inline]
-    fn to_bp(self) -> Bp {
-        stat_to_bp(self.hp, self.mp, self.atk, self.def, self.agi)
-    }
 }
 
 /// 比對模式。
@@ -127,26 +54,17 @@ impl Target {
 pub enum MatchMode {
     /// 取整後整數精確相等 —— 與 cg-pet-calc 一致，可用於差分測試。
     Exact,
-    /// **原程式的作法**：逐軸看檔次落在 `fullRates` 五週期的哪個位置，
-    /// 決定取整前要不要試 ±容差（[`crate::tolerance::tier_nudges`]）。
-    ///
-    /// 容差本身是 `clamp((當前等級 − 入手等級)/200, 0.01, 0.1)`，
-    /// 沒填入手等級時等級差就是當前等級。
-    ///
-    /// **這是預設值。** 這個 crate 存在的理由是重現原程式，所以沒指定模式時
-    /// 就該走原程式那條；要 cg-pet-calc 的精確列舉（對拍時才需要）得明寫
-    /// [`MatchMode::Exact`]。
+    /// 不規則檔次按等級差搜尋百分之一 BP 的修正量。
     #[default]
     Observer,
     /// 全軸一律放寬 ±容差。**移植版自己的延伸，不是原程式的行為**，
-    /// 見模組說明。比 [`MatchMode::Observer`] 寬。
     Tolerant,
     /// 由緊到鬆依序試 [`MatchMode::Exact`] → [`MatchMode::Observer`]
     /// → [`MatchMode::Tolerant`]，第一個有解的就回傳。
     Auto,
 }
 
-/// 隨機檔的搜尋策略。
+/// 精確和寬鬆模式的隨機檔搜尋策略。魔觀直接列舉可行區間。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RandomSearch {
     /// 用反矩陣代數估計後，在 ±`radius` 鄰域列舉（cg-pet-calc 的作法）。
@@ -165,12 +83,7 @@ impl Default for RandomSearch {
 
 /// 加點限制：逐軸的 `[下界, 上界]`，軸順序 `[HP, ATK, DEF, AGI, MP]`。
 ///
-/// 這是原程式「運算模式」（智／野／無／體／力／防／敏／魔）與「加點方式」
-/// （指定加點／混加）在搜尋層的共同表示 —— 那八種模式其實都只是不同的
-/// 每軸上下界。收斂成一個表示之後，列舉迴圈可以直接拿它當邊界，
-/// 順便把解空間砍小（見 `CLAUDE.md` §1.2）。
-///
-/// cg-pet-calc 沒有這個概念，只能無差別列舉所有分配。
+/// 指定加點與混加共用逐軸上下界。「智」另按配點軸數搜尋，「野」另依系別計算。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManualBounds([[i32; 2]; AXES]);
 
@@ -247,7 +160,7 @@ impl ManualBounds {
 /// 推算參數。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct GuessOptions {
-    /// 已知**未**分配的等級點數。野寵通常填 0（點是系統配的，但仍然配掉了）。
+    /// 不計入手動配點的等級數。
     pub not_order_point: i32,
     /// 指定實際檔次（跳過 3125 組列舉，只驗這一組）。
     pub target_grow: Option<GrowRange>,
@@ -255,9 +168,13 @@ pub struct GuessOptions {
     pub random: RandomSearch,
     /// 加點的逐軸上下界。預設 [`ManualBounds::free`]（不限制）。
     pub manual: ManualBounds,
+    /// 「智」未指定配點時，先查未加點及單軸配點，皆無解才查混點。
+    pub smart: bool,
+    /// 野寵在幾級入手。
+    pub wild_level: Option<i32>,
     /// 入手當下的觀測能力（野寵的「使用入手能力」）。`None` 代表不比對。
     ///
-    /// 野寵在 N 級被抓到時，1→N 的等級點是系統配的、玩家一點也沒加
+    /// 野寵在 N 級被抓到時，1→N 的成長由系別決定、玩家一點也沒加
     /// （＝ `not_order_point = N - 1`），所以**入手當下的能力只由實際檔次與
     /// 隨機檔決定**，加點這一項完全不在裡面。
     ///
@@ -276,128 +193,23 @@ pub struct GuessOptions {
     pub random_bounds: RandomBounds,
     /// 找到這麼多組解就停。`0` 代表不設限。
     pub limit: usize,
-    /// 蓋掉自動算出來的比對容差。`None` 表示照模式自己的規則算。
-    ///
-    /// * [`MatchMode::Observer`] → `clamp((當前等級 − 入手等級)/200, 0.01, 0.1)`
-    /// * [`MatchMode::Tolerant`] → [`TOL_MAX`]（0.1）
-    /// * [`MatchMode::Exact`] 下這個欄位沒有作用。
+    /// 指定 Observer 修正幅度或 Tolerant 能力容差。
     pub tolerance: Option<f64>,
 }
 
 impl GuessOptions {
-    /// 該模式實際生效的容差。
-    ///
-    /// `Observer` 要看等級差，所以得知道當前等級 —— 入手等級從
-    /// [`GuessOptions::catch`] 取，沒填就是 0（原程式用 0 代表不使用）。
-    #[inline]
-    fn tol(&self, mode: MatchMode, lvl: i32) -> f64 {
-        match mode {
-            MatchMode::Observer => self.tolerance.unwrap_or_else(|| {
-                level_span_tolerance(lvl, self.catch.map_or(0, |c| c.lvl))
-            }),
-            MatchMode::Tolerant => self.tolerance.unwrap_or(TOL_MAX),
-            // Auto 在 solve() 就已經具體化成其他三種之一
-            MatchMode::Exact | MatchMode::Auto => 0.0,
+    fn offsets(self, mode: MatchMode, tier: i32, span: i32) -> [i32; 2] {
+        if mode != MatchMode::Observer {
+            return [0, 0];
         }
-    }
-}
-
-/// 比對器：把「模式 ＋ 容差 ＋ 逐軸偏移集合」包成一個值。
-///
-/// 逐軸偏移只跟**該組候選檔次**有關，所以在 [`handle_grow_range`] 建一次就好，
-/// 不用在加點／隨機檔的內圈重算。
-#[derive(Debug, Clone, Copy)]
-struct Matcher {
-    mode: MatchMode,
-    tol: f64,
-    /// 逐軸允許的偏移量與其個數（[`MatchMode::Observer`] 專用）。
-    nudges: [([f64; MAX_NUDGES], usize); AXES],
-    /// 五軸是否全都只有一個偏移量（＝ 0）—— 那樣就跟 [`MatchMode::Exact`] 同路。
-    all_exact: bool,
-    /// 剪枝時每項能力要多留的寬放量。
-    ///
-    /// ⚠️ `Observer` 的偏移加在 **BP** 上，傳到能力值會被正算矩陣放大
-    /// （生命／魔力那兩列的係數和是 17），拿 `tol` 當寬放量會把合法解剪掉。
-    stat_slack: [f64; AXES],
-    /// 剪枝時總 BP 要多留的寬放量 —— 每個可偏移的軸各 `tol`。
-    sum_slack: f64,
-}
-
-impl Matcher {
-    fn new(mode: MatchMode, tol: f64, grow: GrowRange) -> Self {
-        let tiers = grow.to_array();
-        let nudges: [([f64; MAX_NUDGES], usize); AXES] =
-            std::array::from_fn(|i| tier_nudges(tiers[i], tol));
-        let movable: [bool; AXES] = std::array::from_fn(|i| nudges[i].1 > 1);
-
-        let (stat_slack, sum_slack) = match mode {
-            // 容差直接定義在能力值上，寬放量就是它本身
-            MatchMode::Tolerant => ([tol; AXES], tol),
-            MatchMode::Observer => {
-                let rows = [fwd::HP, fwd::MP, fwd::ATK, fwd::DEF, fwd::AGI];
-                let slack = std::array::from_fn(|s| {
-                    tol * (0..AXES)
-                        .filter(|&i| movable[i])
-                        .map(|i| rows[s][i].abs())
-                        .sum::<f64>()
-                });
-                (slack, tol * movable.iter().filter(|m| **m).count() as f64)
-            }
-            MatchMode::Exact | MatchMode::Auto => ([0.0; AXES], 0.0),
-        };
-
-        Self {
-            mode,
-            tol,
-            nudges,
-            all_exact: nudges.iter().all(|(_, n)| *n == 1),
-            stat_slack,
-            sum_slack,
-        }
-    }
-
-    /// 五項能力是否吻合。回傳 `Some(true)` 代表**靠偏移量才成立**。
-    fn accepts(&self, bp: Bp, t: [i64; AXES]) -> Option<bool> {
-        match self.mode {
-            MatchMode::Tolerant => stats_within_band(bp, t, self.tol).then_some(true),
-            MatchMode::Observer if !self.all_exact => self.accepts_nudged(bp, t),
-            // Auto 不會走到這裡：solve() 已經把它具體化了
-            _ => stats_equal(bp, t).then_some(false),
-        }
-    }
-
-    /// 逐軸套偏移量後再比對，任何一組吻合就算數。
-    ///
-    /// 原程式對每個欄位獨立地試 `Trunc(v)` → `Trunc(v − tol)` → `Trunc(v + tol)`；
-    /// 這裡的偏移加在 **BP** 上（每軸一個），所以要走過偏移量的笛卡兒積。
-    /// 三軸以上同時落在不規則檔次才會超過 4 組，實務上多半只有 1～2 組。
-    fn accepts_nudged(&self, bp: Bp, t: [i64; AXES]) -> Option<bool> {
-        let base = bp.to_array();
-        let counts: [usize; AXES] = std::array::from_fn(|i| self.nudges[i].1);
-        let total: usize = counts.iter().product();
-        for combo in 0..total {
-            let mut rest = combo;
-            let mut v = base;
-            let mut nudged = false;
-            for i in 0..AXES {
-                let k = rest % counts[i];
-                rest /= counts[i];
-                if k != 0 {
-                    v[i] += self.nudges[i].0[k];
-                    nudged = true;
-                }
-            }
-            if stats_equal(Bp::from_array(v), t) {
-                return Some(nudged);
-            }
-        }
-        None
+        observer_offsets(tier, span, self.tolerance)
     }
 }
 
 /// 一組推算結果。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Candidate {
+    pub capture: Option<Capture>,
     /// 推出來的實際檔次。
     pub grow: GrowRange,
     /// 加點分布，軸順序 `[HP, ATK, DEF, AGI, MP]`。
@@ -429,42 +241,90 @@ pub struct GuessOutcome {
 
 /// 推算：給定圖鑑檔次與觀測能力，找出所有自洽的 `(檔次, 加點, 隨機檔)`。
 ///
-/// 依 cg-pet-calc `guess()` 的三段策略，但第三段換成容差重試
-/// （原版第三段是連續 LP 可行性回退 —— 那是因為它沒有容差模型才需要的補丁）。
+/// 魔觀先決定要查哪一批配點，Auto 則在各比對模式之間依序重試。
 pub fn solve(catalog: GrowRange, target: Target, opts: GuessOptions) -> GuessOutcome {
     let full_point = target.lvl - 1 - opts.not_order_point;
 
-    // 依序嘗試 (加點總數, 比對模式)，第一個有解的就回傳
-    let mut attempts: Vec<(i32, MatchMode)> = Vec::new();
-    let ladder = |m: MatchMode, attempts: &mut Vec<(i32, MatchMode)>| {
-        attempts.push((full_point, m));
-        if target.lvl != 1 {
-            attempts.push((0, m));
-        }
+    let modes = match opts.mode {
+        MatchMode::Auto => &[MatchMode::Exact, MatchMode::Observer, MatchMode::Tolerant][..],
+        _ => std::slice::from_ref(&opts.mode),
     };
-    match opts.mode {
-        MatchMode::Exact | MatchMode::Observer | MatchMode::Tolerant => {
-            ladder(opts.mode, &mut attempts);
-        }
-        // 由緊到鬆：精確 → 原程式的規則 → 全軸放寬
-        MatchMode::Auto => {
-            ladder(MatchMode::Exact, &mut attempts);
-            ladder(MatchMode::Observer, &mut attempts);
-            ladder(MatchMode::Tolerant, &mut attempts);
-        }
-    }
-
-    for (point, mode) in attempts {
-        if point < 0 {
+    for &mode in modes {
+        if let (MatchMode::Observer, Some(level)) = (mode, opts.wild_level) {
+            let point = target.lvl - level;
+            let mut candidates = Vec::new();
+            for class in 0..=5 {
+                let capture = Some(Capture { level, class });
+                let remaining = GuessOptions {
+                    limit: opts.limit.saturating_sub(candidates.len()),
+                    ..opts
+                };
+                candidates.extend(search(
+                    catalog, target, point, mode, remaining, AXES, capture,
+                ));
+                if level == 1 || (opts.limit > 0 && candidates.len() >= opts.limit) {
+                    break;
+                }
+            }
+            if !candidates.is_empty() || opts.mode != MatchMode::Auto {
+                return GuessOutcome {
+                    candidates,
+                    mode,
+                    point,
+                };
+            }
             continue;
         }
-        let candidates = search(catalog, target, point, mode, opts);
-        if !candidates.is_empty() {
-            return GuessOutcome {
-                candidates,
-                mode,
-                point,
-            };
+        let smart =
+            opts.smart && mode == MatchMode::Observer && opts.manual == ManualBounds::free();
+        if smart && full_point > 0 {
+            let mut candidates = search(catalog, target, 0, mode, opts, 0, None);
+            let mut point = 0;
+            if opts.limit == 0 || candidates.len() < opts.limit {
+                let mut single = search(
+                    catalog,
+                    target,
+                    full_point,
+                    mode,
+                    GuessOptions {
+                        limit: opts.limit.saturating_sub(candidates.len()),
+                        ..opts
+                    },
+                    1,
+                    None,
+                );
+                if !single.is_empty() {
+                    point = full_point;
+                    single.sort_by_key(|c| c.manual.iter().position(|&p| p > 0));
+                    candidates.extend(single);
+                }
+            }
+            if !candidates.is_empty() {
+                return GuessOutcome {
+                    candidates,
+                    mode,
+                    point,
+                };
+            }
+        }
+        let last = (0..AXES).filter(|&i| opts.manual.hi(i) > 0).count();
+        let first = if smart && full_point > 0 { 2 } else { last };
+        for max_axes in first..=last {
+            for point in [full_point, 0] {
+                if point >= 0 {
+                    let candidates = search(catalog, target, point, mode, opts, max_axes, None);
+                    if !candidates.is_empty() {
+                        return GuessOutcome {
+                            candidates,
+                            mode,
+                            point,
+                        };
+                    }
+                }
+                if full_point == 0 || mode == MatchMode::Observer {
+                    break;
+                }
+            }
         }
     }
 
@@ -479,284 +339,331 @@ pub fn solve(catalog: GrowRange, target: Target, opts: GuessOptions) -> GuessOut
     }
 }
 
+type Columns = [[f64; AXES]; AXES];
+
+fn inverse_columns() -> Columns {
+    std::array::from_fn(|col| {
+        let mut unit = [0.; AXES];
+        unit[col] = 1.;
+        lu_solve(M_BP, unit).unwrap()
+    })
+}
+
+/// 用係數正負取五維方盒在各 BP 軸上的投影。
+fn bp_intervals(target: Target, slack: f64, columns: &Columns) -> [[f64; 2]; AXES] {
+    let center = target.to_array().map(|v| (v - PROP_BASE) as f64 + 0.5);
+    let mid = lu_solve(M_BP, center).unwrap();
+    let mut radius = [0.; AXES];
+    for inverse in columns {
+        for i in 0..AXES {
+            radius[i] += inverse[i].abs() * (0.50005 + slack);
+        }
+    }
+    std::array::from_fn(|i| [mid[i] - radius[i], mid[i] + radius[i]])
+}
+
+#[derive(Clone, Copy, Default)]
+struct Axis {
+    tier: i32,
+    random: i32,
+    manual: i32,
+    bp: f64,
+    // 修正量以百分之一 BP 計。候選表保留原始 BP，修正只用來判定可行性。
+    delta: [i32; 2],
+}
+
+struct Search {
+    columns: Columns,
+    catalog: GrowRange,
+    opts: GuessOptions,
+    mode: MatchMode,
+    target: Target,
+    axes: [Vec<Axis>; AXES],
+    hits: Vec<Candidate>,
+    span: i32,
+    max_axes: usize,
+    capture: Option<Capture>,
+    repairs: std::collections::BTreeMap<[[i32; AXES]; 2], usize>,
+}
+
+impl Search {
+    fn enumerate(&mut self, chosen: &mut [Axis; AXES], i: usize, random: i32, points: i32) {
+        if i == AXES {
+            if random == 0 && points == 0 {
+                self.check(*chosen);
+            }
+            return;
+        }
+        for k in 0..self.axes[i].len() {
+            if self.opts.limit != 0 && self.hits.len() >= self.opts.limit {
+                return;
+            }
+            let a = self.axes[i][k];
+            if a.manual > 0 && chosen[..i].iter().filter(|x| x.manual > 0).count() >= self.max_axes
+            {
+                continue;
+            }
+            if a.random <= random && a.manual <= points {
+                chosen[i] = a;
+                self.enumerate(chosen, i + 1, random - a.random, points - a.manual);
+            }
+        }
+    }
+
+    fn check(&mut self, axes: [Axis; AXES]) {
+        let rate = self.opts.target_grow.unwrap_or(self.catalog).bprate;
+        let grow = GrowRange::from_array(axes.map(|a| a.tier), rate);
+        let random = axes.map(|a| a.random);
+        let manual = axes.map(|a| a.manual);
+        let bp = Bp::from_array(axes.map(|a| a.bp));
+        // 原版在四軸以上不規則且升了至少 25 級時，同組實檔及配點只收前兩組修正解。
+        // 隨機檔逐軸遞增列舉，仍須繼續檢查後續的精確解。
+        let key = [grow.to_array(), manual];
+        let capped = self.mode == MatchMode::Observer
+            && self.span >= 25
+            && axes.iter().filter(|a| a.delta != [0, 0]).count() >= 4;
+        if capped
+            && self.repairs.get(&key).copied().unwrap_or(0) >= 2
+            && !stats_equal(bp, self.target.to_array())
+        {
+            return;
+        }
+        let Some(mut approximate) = self.matches(self.target, bp, axes.map(|a| a.delta)) else {
+            return;
+        };
+        if let Some(catch) = self.opts.catch {
+            let initial = grow.bp_from_capture(catch.lvl, random, [0; AXES], self.capture);
+            let limits = grow.to_array().map(|g| {
+                self.opts.offsets(
+                    self.mode,
+                    g,
+                    if self.capture.is_some() {
+                        0
+                    } else {
+                        catch.lvl - 1
+                    },
+                )
+            });
+            let Some(adjusted) = self.matches(catch, initial, limits) else {
+                return;
+            };
+            approximate |= adjusted;
+        }
+        if capped && approximate {
+            *self.repairs.entry(key).or_default() += 1;
+        }
+        self.hits.push(Candidate {
+            capture: self.capture,
+            grow,
+            manual,
+            random,
+            bp,
+            stat: bp.calc_real_num(),
+            lost_bp: self.catalog.sum() - grow.sum(),
+            possible_lost: possible_lost_range(grow, self.catalog),
+            approximate,
+        });
+    }
+
+    fn matches(&self, target: Target, bp: Bp, delta: [[i32; 2]; AXES]) -> Option<bool> {
+        let v = bp.to_array();
+        let t = target.to_array();
+        let residual = std::array::from_fn(|s| raw_stat(&v, s) - (t[s] - PROP_BASE) as f64);
+        if self.mode == MatchMode::Tolerant {
+            let tol = self.opts.tolerance.unwrap_or(TOL_MAX);
+            return residual
+                .iter()
+                .all(|&x| x >= -tol && x < 1. + tol)
+                .then_some(true);
+        }
+        if stats_equal(bp, t) {
+            return Some(false);
+        }
+        if self.mode != MatchMode::Observer {
+            return None;
+        }
+        let span = f64::from(self.span);
+        if self.opts.tolerance.is_none() && span > 0. {
+            let down = (0.01 + span / 400.).max(0.02).min(span / 100.);
+            let up = (0.01 + span / 600.).max(0.03).min(span / 200.);
+            for (s, gain) in [8., 10., 2.7, 3., 2.].into_iter().enumerate() {
+                if residual[s] >= 1. + down * gain || residual[s] <= -up * gain {
+                    return None;
+                }
+            }
+        }
+        // 原版的修正迴圈按血攻防敏魔取反矩陣的「欄」，與初步反推 BP 的列不同。
+        // 先把偏移區間朝零截成百分之一 BP，再和檔次允許的範圍相交。
+        let order = [0, 2, 3, 4, 1];
+        let mut delta = delta;
+        for (i, &col) in order.iter().enumerate() {
+            if delta[i] == [0, 0] {
+                continue;
+            }
+            let mut lo = 0.;
+            let mut hi = 0.;
+            for (j, &stat) in order.iter().enumerate() {
+                let k = self.columns[col][j];
+                let base = -residual[stat] * k;
+                lo += base + k.min(0.);
+                hi += base + k.max(0.);
+            }
+            delta[i][0] = delta[i][0].max((lo * 100.) as i32);
+            delta[i][1] = delta[i][1].min((hi * 100.) as i32);
+            if delta[i][0] > delta[i][1] {
+                return None;
+            }
+        }
+        adjustable(residual, &delta, 0).then_some(true)
+    }
+}
+
+// 同一個偏移必須同時滿足所有能力。用還沒選的軸能提供的最小、最大貢獻
+// 縮小本軸的整數區間，找到一個可行點就停，避免把同一組隨機檔重複計權。
+fn adjustable(residual: [f64; AXES], delta: &[[i32; 2]; AXES], i: usize) -> bool {
+    if i == AXES {
+        return residual.iter().all(|&x| fix_pos(x) == 0);
+    }
+    let [mut lo, mut hi] = delta[i];
+    for s in 0..AXES {
+        let scale = M_BP[s][i] / 100.;
+        let mut min = residual[s];
+        let mut max = min;
+        for j in i + 1..AXES {
+            min += M_BP[s][j] * f64::from(delta[j][0]) / 100.;
+            max += M_BP[s][j] * f64::from(delta[j][1]) / 100.;
+        }
+        lo = lo.max(((-0.00005 - max) / scale).floor() as i32);
+        hi = hi.min(((1. - min) / scale).ceil() as i32);
+        if lo > hi {
+            return false;
+        }
+    }
+    (lo..=hi).rev().any(|d| {
+        let next = std::array::from_fn(|s| residual[s] + M_BP[s][i] * f64::from(d) / 100.);
+        adjustable(next, delta, i + 1)
+    })
+}
+
 fn search(
     catalog: GrowRange,
     target: Target,
     point: i32,
     mode: MatchMode,
     opts: GuessOptions,
+    max_axes: usize,
+    capture: Option<Capture>,
 ) -> Vec<Candidate> {
-    let mut out = Vec::new();
-
-    // 觀測值取整前的 BP 區間：[toBP(stat), toBP(stat+1)]
-    let o_sum = target.to_bp().sum();
-    let up_bp = target.plus_one().to_bp();
-    let o_up_sum = up_bp.sum();
-
-    let mut visit = |grow: GrowRange| {
-        if opts.limit > 0 && out.len() >= opts.limit {
-            return;
-        }
-        if !grow.contains(catalog) {
-            return;
-        }
-        handle_grow_range(
-            grow, catalog, target, point, mode, opts, o_sum, o_up_sum, up_bp, &mut out,
-        );
+    let slack = if mode == MatchMode::Tolerant {
+        opts.tolerance.unwrap_or(TOL_MAX)
+    } else {
+        0.
     };
-
-    match opts.target_grow {
-        Some(g) => visit(g),
-        None => catalog.loop_range_within(opts.loss, visit),
-    }
-
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_grow_range(
-    grow: GrowRange,
-    catalog: GrowRange,
-    target: Target,
-    point: i32,
-    mode: MatchMode,
-    opts: GuessOptions,
-    o_sum: f64,
-    o_up_sum: f64,
-    up_bp: Bp,
-    out: &mut Vec<Candidate>,
-) {
-    let at = grow.calc_bp_at_level(target.lvl, Some(f64::from(point)));
-
-    // 逐軸偏移只跟這組候選檔次有關，建一次給底下所有加點／隨機檔共用。
-    let tol = opts.tol(mode, target.lvl);
-    let matcher = Matcher::new(mode, tol, grow);
-
-    // 總 BP 必須落在觀測區間內 —— 這一刀砍掉絕大多數候選
-    if !(at.sum_full_bp >= o_sum - matcher.sum_slack
-        && at.sum_full_bp <= o_up_sum + matcher.sum_slack)
-    {
-        return;
-    }
-
-    let base = at.base_bp.to_array();
-    let up = up_bp.to_array();
-    // softLimit：這一軸還能塞多少加點才不會超過觀測上界
-    let soft: [f64; AXES] = std::array::from_fn(|i| up[i] - base[i] + 1.0);
-
-    let bprate = grow.bprate;
-    let t = target.to_array();
-    let possible_lost = possible_lost_range(grow, catalog);
-    let lost_bp = catalog.sum() - grow.sum();
-    // 入手能力只跟 (檔次, 隨機檔) 有關，跟加點無關 —— 所以基礎 BP 在進加點迴圈前
-    // 就算好，整個迴圈共用一份。
-    let catch = opts.catch.map(|c| CatchCheck::new(grow, c));
-
-    // 隨機檔對每項能力的貢獻界限：r 總和 10、各軸 0..10，
-    // 所以 min(c·r) = min(c)*10、max(c·r) = max(c)*10。
-    let rows = [fwd::HP, fwd::MP, fwd::ATK, fwd::DEF, fwd::AGI];
-    let r_min: [f64; AXES] =
-        std::array::from_fn(|s| rows[s].iter().cloned().fold(f64::MAX, f64::min) * 10.0 * bprate);
-    let r_max: [f64; AXES] =
-        std::array::from_fn(|s| rows[s].iter().cloned().fold(f64::MIN, f64::max) * 10.0 * bprate);
-
-    // 加點的逐軸上下界（運算模式／加點方式）。
-    let mb = opts.manual;
-    if mb.min_total() > point {
-        return; // 光下界就吃不完 —— 這組限制在這個等級不可能成立
-    }
-    // 上界＝softLimit、剩餘點數、模式上界，三者取小
-    let cap = |i: usize| (soft[i].floor().min(f64::from(point)) as i32).min(mb.hi(i));
-    // 決定第 i 軸時，後面的軸至少還要吃掉這麼多點
-    let rest_lo = |i: usize| (i + 1..AXES).map(|k| mb.lo(k)).sum::<i32>();
-
-    for a in mb.lo(0)..=cap(0).min(point - rest_lo(0)) {
-        let rem_a = point - a;
-        for b in mb.lo(1)..=cap(1).min(rem_a - rest_lo(1)) {
-            let rem_b = rem_a - b;
-            for c in mb.lo(2)..=cap(2).min(rem_b - rest_lo(2)) {
-                let rem_c = rem_b - c;
-                for d in mb.lo(3)..=cap(3).min(rem_c - rest_lo(3)) {
-                    let e = rem_c - d;
-                    if e < mb.lo(4) || e > mb.hi(4) || e < 0 || f64::from(e) > soft[4] {
-                        continue;
-                    }
-                    let manual = [a, b, c, d, e];
-                    let m: [f64; AXES] = std::array::from_fn(|i| base[i] + f64::from(manual[i]));
-
-                    // 加點後的基礎能力（尚未加隨機檔）
-                    let m_stat: [f64; AXES] = std::array::from_fn(|s| {
-                        let row = &rows[s];
-                        row[0] * m[0]
-                            + row[1] * m[1]
-                            + row[2] * m[2]
-                            + row[3] * m[3]
-                            + row[4] * m[4]
-                    });
-
-                    // 剪枝：隨機檔再怎麼配都補不到目標就跳過
-                    let mut prunable = false;
-                    for s in 0..AXES {
-                        let slack = matcher.stat_slack[s];
-                        let need_lo = (t[s] - PROP_BASE + 1) as f64 - m_stat[s] + slack;
-                        let need_hi = (t[s] - PROP_BASE) as f64 - m_stat[s] - slack;
-                        if need_lo <= r_min[s] || need_hi >= r_max[s] {
-                            prunable = true;
-                            break;
-                        }
-                    }
-                    if prunable {
-                        continue;
-                    }
-
-                    emit_random(
-                        &m,
-                        &m_stat,
-                        bprate,
-                        target,
-                        matcher,
-                        opts,
-                        grow,
-                        manual,
-                        lost_bp,
-                        possible_lost,
-                        catch,
-                        out,
-                    );
-                    if opts.limit > 0 && out.len() >= opts.limit {
-                        return;
-                    }
-                }
+    let columns = inverse_columns();
+    let bounds = bp_intervals(target, slack, &columns);
+    let rate = opts.target_grow.unwrap_or(catalog).bprate;
+    let span = target.lvl - capture.map_or_else(|| opts.catch.map_or(1, |c| c.lvl), |c| c.level);
+    let mut axes = std::array::from_fn(|_| Vec::new());
+    for i in 0..AXES {
+        let [lo, hi] = bounds[i];
+        let [r0, r1] = opts.random_bounds.axis(i);
+        let top = catalog.to_array()[i];
+        let [d0, d1] = opts.loss.axis(i);
+        let losses = match opts.target_grow {
+            Some(g) => {
+                let d = top - g.to_array()[i];
+                d..=d
             }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_random(
-    m: &[f64; AXES],
-    m_stat: &[f64; AXES],
-    bprate: f64,
-    target: Target,
-    matcher: Matcher,
-    opts: GuessOptions,
-    grow: GrowRange,
-    manual: [i32; AXES],
-    lost_bp: i32,
-    possible_lost: [[i32; 2]; AXES],
-    catch: Option<CatchCheck>,
-    out: &mut Vec<Candidate>,
-) {
-    let t = target.to_array();
-    let try_tuple = |r: [i32; AXES], out: &mut Vec<Candidate>| {
-        // 上限要在**這裡**擋，不能只靠呼叫端。同一組（檔次, 加點）底下可以命中
-        // 好幾組隨機檔，一次全推進去就會衝過頭 —— `limit: 5` 拿到 7 組就是這樣來的。
-        // （`Observer` 比 `Exact` 容易多命中，所以是它先把這個洞踩出來的。）
-        if opts.limit > 0 && out.len() >= opts.limit {
-            return;
-        }
-        let x: [f64; AXES] = std::array::from_fn(|i| m[i] + bprate * f64::from(r[i]));
-        let bp = Bp::from_array(x);
-        let Some(mut nudged) = matcher.accepts(bp, t) else {
-            return;
+            None => d0..=d1,
         };
-        // 當前能力對得上還不夠：這組隨機檔在入手當下也得對得上。
-        // 擺在後面是因為能走到這裡的候選已經很少了。
-        if let Some(c) = catch {
-            match c.accepts(r, bprate, &matcher) {
-                Some(n) => nudged |= n,
-                None => return,
+        for loss in losses {
+            let tier = top - loss;
+            if tier < 0 || loss < 0 {
+                continue;
+            }
+            let delta = opts.offsets(mode, tier, span);
+            let min_bp = lo - f64::from(delta[1]) / 100.;
+            // 原版先用反推區間限制隨機檔，再做百分之一 BP 的聯立比對。
+            // 餘一檔的負向修正不會擴大隨機檔上限。
+            let max_bp = if mode == MatchMode::Observer && tier % 5 == 1 {
+                hi + 0.01
+            } else {
+                hi - f64::from(delta[0]) / 100.
+            };
+            for random in r0..=r1 {
+                let base = if mode == MatchMode::Observer {
+                    crate::grow::axis_bp(tier, target.lvl, rate, random, 0, capture)
+                } else {
+                    f64::from(tier) * rate
+                        + crate::full_rate_or_zero(tier) * f64::from(target.lvl - 1)
+                        + f64::from(random) * rate
+                };
+                let start = opts.manual.lo(i).max((min_bp - base).ceil() as i32);
+                let end = point
+                    .min(opts.manual.hi(i))
+                    .min((max_bp - base).floor() as i32);
+                for manual in start..=end {
+                    let mut bp = base + f64::from(manual);
+                    if mode == MatchMode::Observer && max_axes >= 2 && point > 0 {
+                        bp = (bp * 10000.).round().div_euclid(100.) / 100.;
+                    }
+                    if let RandomSearch::Ball { radius } = opts.random {
+                        if mode != MatchMode::Observer && i < AXES - 1 && rate > 0. {
+                            let seed = ((lo + hi) * 0.5 - base - f64::from(manual)) / rate;
+                            if crate::bp::js_round(seed).abs() > f64::from(radius) {
+                                continue;
+                            }
+                        }
+                    }
+                    axes[i].push(Axis {
+                        tier,
+                        random,
+                        manual,
+                        bp,
+                        delta,
+                    });
+                }
             }
         }
-        out.push(Candidate {
-            grow,
-            manual,
-            random: r,
-            bp,
-            stat: bp.calc_real_num(),
-            lost_bp,
-            possible_lost,
-            approximate: nudged,
-        });
+        if axes[i].is_empty() {
+            return Vec::new();
+        }
+    }
+    let mut search = Search {
+        columns,
+        catalog,
+        opts,
+        mode,
+        target,
+        axes,
+        hits: Vec::new(),
+        span,
+        max_axes,
+        capture,
+        repairs: Default::default(),
     };
-
-    let rb = opts.random_bounds;
-    match opts.random {
-        RandomSearch::Exhaustive => {
-            for_each_random_tuple_within(rb, |r| try_tuple(r, out));
-        }
-        RandomSearch::Ball { radius } => {
-            // 代數初猜：r ≈ M_INV · (目標 - 19.5 - 加點後基礎) / bprate。
-            // 用 19.5 而不是 20 是取整數格的中點，讓誤差對稱。
-            let d: [f64; AXES] =
-                std::array::from_fn(|s| ((t[s] as f64) - 19.5 - m_stat[s]) / bprate);
-            let seed = apply_inv(d);
-            let c: [i32; AXES] = std::array::from_fn(|i| crate::bp::js_round(seed[i]) as i32);
-
-            for d0 in -radius..=radius {
-                let r0 = c[0] + d0;
-                if !rb.accepts(0, r0) {
-                    continue;
-                }
-                for d1 in -radius..=radius {
-                    let r1 = c[1] + d1;
-                    if !rb.accepts(1, r1) {
-                        continue;
-                    }
-                    for d2 in -radius..=radius {
-                        let r2 = c[2] + d2;
-                        if !rb.accepts(2, r2) {
-                            continue;
-                        }
-                        for d3 in -radius..=radius {
-                            let r3 = c[3] + d3;
-                            if !rb.accepts(3, r3) {
-                                continue;
-                            }
-                            let r4 = RANDOM_POOL - r0 - r1 - r2 - r3;
-                            if !rb.accepts(4, r4) {
-                                continue;
-                            }
-                            try_tuple([r0, r1, r2, r3, r4], out);
-                        }
-                    }
-                }
-            }
+    search.enumerate(&mut [Axis::default(); AXES], 0, RANDOM_POOL, point);
+    // 原版進入下一組配點前才檢查 150 筆門檻，最後一組要完整保留。
+    if mode == MatchMode::Observer && max_axes >= 2 && point > 0 {
+        search
+            .hits
+            .sort_by_key(|c| (c.grow.to_array(), c.manual, c.random));
+        if search.hits.len() > 150 {
+            let last = search.hits[149];
+            let n = search.hits[150..]
+                .iter()
+                .take_while(|c| c.grow == last.grow && c.manual == last.manual)
+                .count();
+            search.hits.truncate(150 + n);
         }
     }
-}
-
-/// 入手能力的比對器（[`GuessOptions::catch`]）。
-///
-/// 入手等級的基礎 BP 只跟**實際檔次**有關，所以每組檔次候選算一次就好；
-/// 之後每組隨機檔只剩一次 `base + bprate * r` 與一次比對。
-#[derive(Debug, Clone, Copy)]
-struct CatchCheck {
-    /// 入手當下的觀測能力 `[生命, 魔力, 攻擊, 防禦, 敏捷]`。
-    stats: [i64; AXES],
-    /// 入手等級的基礎 BP。**不含加點** —— 那些點在入手當下還沒配。
-    base: [f64; AXES],
-}
-
-impl CatchCheck {
-    fn new(grow: GrowRange, catch: Target) -> Self {
-        Self {
-            stats: catch.to_array(),
-            base: grow.calc_bp_at_level(catch.lvl, None).base_bp.to_array(),
-        }
-    }
-
-    fn accepts(&self, random: [i32; AXES], bprate: f64, m: &Matcher) -> Option<bool> {
-        let x: [f64; AXES] = std::array::from_fn(|i| self.base[i] + bprate * f64::from(random[i]));
-        m.accepts(Bp::from_array(x), self.stats)
-    }
+    search.hits
 }
 
 /// 由 BP 正算出第 `s` 項能力的原始浮點值（取整前）。
 #[inline]
 fn raw_stat(v: &[f64; AXES], s: usize) -> f64 {
-    let rows = [fwd::HP, fwd::MP, fwd::ATK, fwd::DEF, fwd::AGI];
-    let row = &rows[s];
+    let row = &M_BP[s];
     row[0] * v[0] + row[1] * v[1] + row[2] * v[2] + row[3] * v[3] + row[4] * v[4]
 }
 
@@ -764,19 +671,6 @@ fn raw_stat(v: &[f64; AXES], s: usize) -> f64 {
 fn stats_equal(bp: Bp, t: [i64; AXES]) -> bool {
     let v = bp.to_array();
     (0..AXES).all(|s| fix_pos(raw_stat(&v, s)) + PROP_BASE == t[s])
-}
-
-/// 五項能力的原始值是否落在放寬後的整數格內（[`MatchMode::Tolerant`] 專用）。
-///
-/// 觀測值 n 代表真值落在 `[n-20, n-19)`，兩端各放寬 `tol`。
-fn stats_within_band(bp: Bp, t: [i64; AXES], tol: f64) -> bool {
-    let v = bp.to_array();
-    (0..AXES).all(|s| {
-        let raw = raw_stat(&v, s);
-        let lo = (t[s] - PROP_BASE) as f64 - tol;
-        let hi = (t[s] - PROP_BASE + 1) as f64 + tol;
-        raw >= lo && raw < hi
-    })
 }
 
 /// 走訪所有總和為 [`RANDOM_POOL`] 的 5 元組，共 C(14,4) = 1001 組。
@@ -851,12 +745,7 @@ mod tests {
         manual: [i32; AXES],
         random: [i32; AXES],
     ) -> (Target, GuessOutcome) {
-        let at = grow.calc_bp_at_level(lvl, None);
-        let base = at.base_bp.to_array();
-        let x: [f64; AXES] = std::array::from_fn(|i| {
-            base[i] + grow.bprate * f64::from(random[i]) + f64::from(manual[i])
-        });
-        let s = Bp::from_array(x).calc_real_num();
+        let s = grow.bp_at(lvl, random, manual).calc_real_num();
         let target = Target::new(lvl, s.hp, s.mp, s.atk, s.def, s.agi);
 
         let point: i32 = manual.iter().sum();

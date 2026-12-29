@@ -821,6 +821,30 @@ mod tests {
 
     // ── 推算與機率 ──────────────────────────────────────────────────────────
 
+    #[test]
+    fn smart_prefers_single_axis_before_mixed_allocations() {
+        let mut e = engine();
+        let mut req = j!({ "req": {
+            "grow": {"hp":18,"atk":8,"def":20,"agi":34,"mp":45,"bprate":0.2},
+            "target": {"lvl":70,"hp":1170,"mp":2401,"atk":169,"def":282,"agi":269},
+            "not_order_point": 0, "calc_mode": "smart", "manual": {"kind":"free"},
+            "catch_stat": null, "mode": "observer", "exhaustive": false,
+            "tolerance": null, "target_grow": null, "limit": 0
+        }});
+        let resp = e.dispatch("guess", req.clone()).unwrap();
+        let rows = resp["candidates"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["random"], j!([5,1,1,0,3]));
+        assert!(rows
+            .iter()
+            .any(|c| c["lost"] == j!([1, 2, 1, 0, 4]) && c["approximate"] == true));
+        assert!(rows.iter().all(|c| c["manual"] == j!([0, 0, 0, 0, 69])));
+
+        req["req"]["manual"] = j!({"kind":"fixed","points":[0,0,3,0,66]});
+        let mixed = e.dispatch("guess", req).unwrap();
+        assert!(mixed["total"].as_u64().unwrap() > 0);
+    }
+
     /// 走完整條 `forward` → `guess` 的線路，回傳引擎與 `guess` 的原始 JSON。
     ///
     /// 刻意用 `Value` 而不是 [`GuessResp`]：那個型別的 `mode` 是 `&'static str`，
@@ -924,11 +948,11 @@ mod tests {
         );
     }
 
-    /// 一隻掉了檔的野寵：圖鑑 27/16/25/15/37，實際 25/14/23/13/35。
+    /// 一隻掉了檔、沒加點的家寵：圖鑑 27/16/25/15/37，實際 25/14/23/13/35。
     ///
     /// `sample_guess` 那組沒掉檔、候選只差在隨機檔，12 欄裡幾乎每欄都已經確定
     /// —— 那是測不出「再篩選」的。這一組才有東西可以問。
-    fn wild_guess(lvl: i32) -> (Engine, Value) {
+    fn unallocated_guess(lvl: i32) -> (Engine, Value) {
         let mut e = engine();
         let row = e
             .dispatch(
@@ -948,7 +972,7 @@ mod tests {
                     "grow": {"hp":27,"atk":16,"def":25,"agi":15,"mp":37,"bprate":0.2},
                     "target": {"lvl":lvl,"hp":s["hp"],"mp":s["mp"],"atk":s["atk"],
                                "def":s["def"],"agi":s["agi"]},
-                    "not_order_point": lvl - 1, "calc_mode": "wild", "manual": null,
+                    "not_order_point": lvl - 1, "calc_mode": "none", "manual": null,
                     "catch_stat": null, "mode": "observer", "exhaustive": true,
                     "tolerance": null, "target_grow": null, "limit": 0
                 }}),
@@ -964,7 +988,7 @@ mod tests {
     /// 也是「為什麼不是把約束全塞在算之前就好」的答案。
     #[test]
     fn the_wisdom_column_is_information_the_query_never_had() {
-        let (e, resp) = wild_guess(60);
+        let (e, resp) = unallocated_guess(60);
         assert!(resp["total"].as_u64().unwrap() > 1, "只有一組解，測不出篩選");
 
         let before = e.dispatch_ref("refine", j!({ "req": {} })).unwrap();
@@ -1014,7 +1038,7 @@ mod tests {
     /// ⚠️ 倖存的不見得只有一組（BP 小數不同的同伴會一起留下），但那不影響收工。
     #[test]
     fn every_column_settling_is_how_the_questions_end() {
-        let (e, resp) = wild_guess(60);
+        let (e, resp) = unallocated_guess(60);
         let c = &resp["candidates"][0];
         let s = &c["stat"];
         let bp: Vec<i64> = c["bp"]
@@ -1059,7 +1083,7 @@ mod tests {
     /// 期望留下來的筆數由**掃全部候選**算出來，不是寫死的。
     #[test]
     fn the_bp_column_asks_for_the_truncated_integer_like_the_original() {
-        let (e, resp) = wild_guess(60);
+        let (e, resp) = unallocated_guess(60);
         let cands = resp["candidates"].as_array().unwrap();
         assert!(!resp["truncated"].as_bool().unwrap(), "被截斷就不能拿列表當全集");
 
@@ -1124,7 +1148,7 @@ mod tests {
     /// 順帶釘住「只剩一個選項 ⇔ 那一欄已確定」，`settled` 就是這樣導出來的。
     #[test]
     fn the_dropdown_lists_exactly_the_values_the_survivors_take() {
-        let (e, _) = wild_guess(60);
+        let (e, _) = unallocated_guess(60);
         let out = e.dispatch_ref("refine", j!({ "req": {} })).unwrap();
         let cands = out["result"]["candidates"].as_array().unwrap();
         assert!(!out["result"]["truncated"].as_bool().unwrap(), "被截斷就不能拿列表當全集");
@@ -1163,7 +1187,7 @@ mod tests {
     /// 另外釘住「不能拿 `lost_marginal` 代替」：那張表只有 0..=4 五格。
     #[test]
     fn the_narrowed_loss_range_scans_every_survivor() {
-        let (e, _) = wild_guess(60);
+        let (e, _) = unallocated_guess(60);
         let out = e.dispatch_ref("refine", j!({ "req": {} })).unwrap();
         let cands = out["result"]["candidates"].as_array().unwrap();
         assert!(!out["result"]["truncated"].as_bool().unwrap(), "被截斷就不能拿列表當全集");
