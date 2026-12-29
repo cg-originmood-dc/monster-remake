@@ -350,10 +350,7 @@ pub struct ForwardRow {
 
 /// 組出某等級的完整 BP：基礎成長 ＋ 隨機檔 ＋ 加點。
 pub fn compose_bp(grow: GrowRange, lvl: i32, random: [i32; AXES], manual: [i32; AXES]) -> Bp {
-    let base = grow.calc_bp_at_level(lvl, None).base_bp.to_array();
-    Bp::from_array(std::array::from_fn(|i| {
-        base[i] + grow.bprate * f64::from(random[i]) + f64::from(manual[i])
-    }))
+    grow.bp_at(lvl, random, manual)
 }
 
 pub fn forward_row(req: &ForwardReq, lvl: i32) -> ForwardRow {
@@ -424,12 +421,12 @@ pub fn match_mode_name(m: MatchMode) -> &'static str {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CalcMode {
-    /// 智 —— 家寵，等級點自由分配。
+    /// 智 —— 魔觀先查未加點及純點，再依序試二至五軸。
     #[default]
     Smart,
-    /// 野 —— 野寵，等級點由系統隨機配。
+    /// 野 —— 魔觀按系別計算捕獲時的 BP。
     ///
-    /// 解空間跟「智」一樣（都是自由分配），差別在前端：野寵沒有玩家加點，
+    /// 野寵不優先搜尋純點。前端沒有玩家加點，
     /// 取而代之的是「入手等級」與「入手能力」欄位。
     Wild,
     /// 無 —— 完全未加點，`lvl - 1` 點全部沒配。
@@ -494,8 +491,7 @@ pub struct GuessReq {
     /// 圖鑑檔次（上限）。
     pub grow: GrowDto,
     pub target: TargetDto,
-    /// 已知未分配的等級點。野寵的「入手等級 N」＝ `N - 1` 點是系統配的，
-    /// 那段仍然配掉了，所以這裡通常還是 0；真正沒配才填。
+    /// 不參與手動配點的等級數。野寵填入手等級減一。
     #[serde(default)]
     pub not_order_point: i32,
     /// 運算模式（智／野／無／體／力／防／敏／魔）。
@@ -512,7 +508,7 @@ pub struct GuessReq {
     pub catch_stat: Option<TargetDto>,
     #[serde(default)]
     pub mode: MatchModeDto,
-    /// 隨機檔窮舉全部 1001 組（慢但完備），否則只搜代數估計的 ±1 鄰域。
+    /// 精確與寬鬆模式使用完整隨機檔範圍，否則只搜 ±1 鄰域。魔觀固定按區間搜尋。
     #[serde(default)]
     pub exhaustive: bool,
     #[serde(default)]
@@ -627,6 +623,15 @@ impl From<&GuessReq> for GuessOptions {
         GuessOptions {
             not_order_point: r.effective_not_order_point(),
             manual: r.manual_bounds(),
+            wild_level: (r.calc_mode == CalcMode::Wild).then(|| {
+                match r.catch_stat {
+                    Some(c) => c.lvl,
+                    None if r.not_order_point > 0 => r.not_order_point + 1,
+                    None => r.target.lvl,
+                }
+            }),
+            smart: r.calc_mode == CalcMode::Smart
+                && matches!(r.manual, None | Some(ManualPlanDto::Free)),
             catch: r.catch_stat.map(Into::into),
             target_grow: r.target_grow.map(Into::into),
             mode: r.mode.into(),
@@ -645,6 +650,7 @@ impl From<&GuessReq> for GuessOptions {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CandidateDto {
+    pub class: Option<u8>,
     /// 推出來的實際檔次 `[HP, ATK, DEF, AGI, MP]`。
     pub grow: [i32; AXES],
     /// 逐軸掉檔量＝圖鑑 − 實際。
@@ -664,6 +670,7 @@ fn candidate_dto(c: &Candidate, catalog: GrowRange, percent: f64) -> CandidateDt
     let cat = catalog.to_array();
     let grow = c.grow.to_array();
     CandidateDto {
+        class: c.capture.map(|x| x.class),
         grow,
         lost: std::array::from_fn(|i| cat[i] - grow[i]),
         lost_bp: c.lost_bp,
@@ -726,6 +733,7 @@ pub struct LostComboDto {
 /// 原程式結果欄的一列：`10檔  0 -4 1 2 1 11.52%`。
 #[derive(Debug, Clone, Serialize)]
 pub struct ApparentComboDto {
+    pub class: Option<u8>,
     /// 逐軸的 `表觀檔次 − 圖鑑檔次`（＝ `隨機檔 − 掉檔`），可正可負。
     ///
     /// 原程式就是照這個數字原樣印，沒有換號。
@@ -761,6 +769,7 @@ impl From<&Distribution> for DistributionDto {
                 .apparent_combos
                 .iter()
                 .map(|c| ApparentComboDto {
+                    class: c.class,
                     apparent: c.apparent,
                     total: c.total,
                     percent: c.percent,
@@ -1042,6 +1051,11 @@ pub struct RefineResp {
     pub narrowed_loss: Option<[[i32; 2]; AXES]>,
 }
 
+// BP 先消除二進位浮點尾差，再與畫面上的整數比對。
+fn display_bp(bp: f64) -> i64 {
+    petcalc::bp::fix_pos(bp)
+}
+
 impl RefineReq {
     /// 掃一遍候選表，套 12 個框。留空的欄不比對。
     pub fn eval(
@@ -1087,7 +1101,7 @@ impl RefineReq {
             return false;
         }
         let bp = c.bp.to_array();
-        if (0..AXES).any(|i| matches!(self.bp[i], Some(w) if bp[i].trunc() as i64 != w)) {
+        if (0..AXES).any(|i| matches!(self.bp[i], Some(w) if display_bp(bp[i]) != w)) {
             return false;
         }
         let grow = c.grow.to_array();
@@ -1131,7 +1145,7 @@ impl RefineOptions {
             let b = c.bp.to_array();
             let g = c.grow.to_array();
             for i in 0..AXES {
-                bp[i].insert(b[i].trunc() as i64);
+                bp[i].insert(display_bp(b[i]));
                 grow[i].insert(g[i]);
             }
         }

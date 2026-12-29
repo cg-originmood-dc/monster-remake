@@ -351,6 +351,7 @@ const ApparentRows = ({ d }) => {
     const rows = d.apparent_combos ?? [];
     if (rows.length === 0) return null;
     const peak = Math.max(...rows.map((c) => c.percent));
+    const wild = rows.some((c) => c.class != null);
 
     return html`
         <div class="combo-block">
@@ -368,6 +369,7 @@ const ApparentRows = ({ d }) => {
                                     ${a}
                                 </th>`,
                             )}
+                            ${wild && html`<th>系別</th>`}
                             <th class="pct">機率</th>
                         </tr>
                     </thead>
@@ -384,6 +386,7 @@ const ApparentRows = ({ d }) => {
                                             ${v}
                                         </td>`,
                                     )}
+                                    ${wild && html`<td>${c.class}</td>`}
                                     <td class="pct">${c.percent.toFixed(2)}%</td>
                                 </tr>
                             `,

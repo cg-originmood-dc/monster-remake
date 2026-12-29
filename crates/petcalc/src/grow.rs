@@ -139,7 +139,61 @@ pub struct BpAtLevel {
     pub sum_full_bp: f64,
 }
 
+/// 野生階段的系別決定每級倍率。入手後才按實檔查表成長。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Capture {
+    pub level: i32,
+    pub class: u8,
+}
+
+/// 魔觀從 67 檔起用低六位循環查成長表，初始 BP 仍用完整檔次。
+pub(crate) fn growth_index(tier: i32) -> i32 {
+    if tier >= 67 {
+        (tier - 1) % 64 + 1
+    } else {
+        tier
+    }
+}
+
+pub(crate) fn axis_bp(
+    tier: i32,
+    lvl: i32,
+    rate: f64,
+    random: i32,
+    manual: i32,
+    capture: Option<Capture>,
+) -> f64 {
+    let Some(c) = capture else {
+        return f64::from(tier) * rate
+            + full_rate_or_zero(growth_index(tier)) * f64::from(lvl - 1)
+            + f64::from(random) * rate
+            + f64::from(manual);
+    };
+    let wild_levels = lvl.min(c.level) - 1;
+    let factor = rate + f64::from(wild_levels) * (45. - f64::from(c.class)) / 1000.;
+    f64::from(tier + random) * factor
+        + full_rate_or_zero(growth_index(tier)) * f64::from(lvl - 1 - wild_levels)
+        + f64::from(manual)
+}
+
 impl GrowRange {
+    pub fn bp_at(self, lvl: i32, random: [i32; AXES], manual: [i32; AXES]) -> Bp {
+        self.bp_from_capture(lvl, random, manual, None)
+    }
+
+    pub fn bp_from_capture(
+        self,
+        lvl: i32,
+        random: [i32; AXES],
+        manual: [i32; AXES],
+        capture: Option<Capture>,
+    ) -> Bp {
+        let tiers = self.to_array();
+        Bp::from_array(std::array::from_fn(|i| {
+            axis_bp(tiers[i], lvl, self.bprate, random[i], manual[i], capture)
+        }))
+    }
+
     pub const fn new(hp: i32, atk: i32, def: i32, agi: i32, mp: i32, bprate: f64) -> Self {
         Self {
             hp,
@@ -191,14 +245,11 @@ impl GrowRange {
     /// `lvlpoint` 傳 `None` 代表「等級點全部可用」，即 `lvl - 1`。
     pub fn calc_bp_at_level(self, lvl: i32, lvlpoint: Option<f64>) -> BpAtLevel {
         let lvldiff = f64::from(lvl - 1);
-        let tiers = self.to_array();
-
-        let mut bps = [0.0f64; AXES];
-        for (i, &tier) in tiers.iter().enumerate() {
-            bps[i] = f64::from(tier) * self.bprate + full_rate_or_zero(tier) * lvldiff;
-        }
-
-        let base_bp = Bp::from_array(bps);
+        // cg-pet-calc 對拍介面使用線性索引，魔觀的正反算走 bp_at。
+        let base_bp = Bp::from_array(
+            self.to_array()
+                .map(|tier| f64::from(tier) * self.bprate + full_rate_or_zero(tier) * lvldiff),
+        );
         let sum_base_bp = base_bp.sum() + f64::from(RANDOM_POOL) * self.bprate;
         let lvlpoint = lvlpoint.unwrap_or(lvldiff);
 

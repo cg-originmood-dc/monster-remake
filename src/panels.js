@@ -186,8 +186,7 @@ export const AnalyzePanel = ({ s, set, constants, catchParsed }) => {
             ${
                 wild &&
                 html`<p class="hint wild">
-                野寵的 1→${s.catchLvl} 級是系統隨機配的，這 ${Math.max(0, s.catchLvl - 1)}
-                點不算玩家加點。
+                魔觀會試算第 0 至 5 系。入手等級保留 1 且未填入手能力時，視為當前等級剛捕獲。
             </p>`
             }
 
@@ -208,14 +207,14 @@ export const AnalyzePanel = ({ s, set, constants, catchParsed }) => {
  * 推算的比對方式。**「魔觀」排第一而且是預設** —— 這個專案要的是跟原程式一樣。
  *
  * 「魔觀」是原程式的規則：只在該軸檔次落在成長係數表五週期的不規則處
- * （`檔次 % 5 ∈ {0, 1}`）才放寬取整邊界，容差 `= clamp((等級−入手等級)/200, 0.01, 0.1)`。
+ * （`檔次 % 5 ∈ {0, 1}`）才按等級差搜尋百分之一 BP 的修正量。
  * 「精確」是 cg-pet-calc 的作法，留著是因為它是對拍的基準。
  * 「寬鬆」則是移植版早期照錯誤理解做的全軸放寬，比原程式鬆，留著當最後手段。
  */
 const MATCH_MODES = [
     { key: 'observer', label: '魔觀', title: '原程式的規則：只修不規則檔次的取整邊界（預設）' },
     { key: 'exact', label: '精確', title: '取整後完全相等（cg-pet-calc 的作法）' },
-    { key: 'tolerant', label: '寬鬆', title: '全軸一律放寬 ±0.1（移植版的延伸，比原程式鬆）' },
+    { key: 'tolerant', label: '寬鬆', title: '各項能力的整數區間向兩側放寬 0.1' },
     { key: 'auto', label: '自動', title: '由緊到鬆：精確 → 魔觀 → 寬鬆，第一個有解的就用' },
 ];
 
